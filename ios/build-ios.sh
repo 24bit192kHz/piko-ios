@@ -44,14 +44,15 @@ mkdir -p "$OUT" "$CACHE"
 echo "== gen-platforms"
 python3 "$P/scripts/gen-platforms.py"
 
-echo "== cargo: the core for aarch64-apple-ios (with DeepFilterNet3 for voice notes)"
+echo "== cargo: the core for aarch64-apple-ios (Piko.dylib), and with DeepFilterNet3 for voice notes (PikoDenoise.dylib)"
 # soniqo's DeepFilterNet3 graph (checked by SHA-256), compiled into the core as in Android's libpikodf.
 "$P/native/pikodf/fetch.sh" --model-only
 # tract's ARM kernels are assembled by cc-rs: Theos's clang and SDK stand in for xcrun.
 SDK="$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk | head -1)"
 (cd "$P/core" && SDKROOT="$SDK" CC_aarch64_apple_ios="$THEOS/toolchain/linux/iphone/bin/clang" \
   AR_aarch64_apple_ios="$THEOS/toolchain/linux/iphone/bin/ar" IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  cargo rustc --release --lib --crate-type staticlib --target aarch64-apple-ios --features denoise)
+  cargo rustc --release --lib --crate-type staticlib --target aarch64-apple-ios -j 24 \
+  && CARGO_TARGET_DIR=target-denoise cargo rustc --release --lib --crate-type staticlib --target aarch64-apple-ios -j 24 --features denoise)
 
 BUNDLE="$IOS/Piko/layout/Library/Application Support/Piko.bundle"
 # Voice notes: the Silero VAD weights the Android app ships (one copy, in the Android resources).
@@ -65,16 +66,32 @@ if [ "$selftest" = 1 ]; then
   cp "$P"/core/tests/*.json "$BUNDLE/selftest/"
 fi
 
+echo "== theos: PikoDenoise.dylib"
+(cd "$IOS/PikoDenoise" && rm -rf .theos && make FINALPACKAGE=1 -j8 >/dev/null)
+DENOISE_DYLIB="$IOS/PikoDenoise/.theos/obj/PikoDenoise.dylib"
+[ -s "$DENOISE_DYLIB" ] || { echo "PikoDenoise.dylib missing"; exit 1; }
+
 echo "== theos: Piko.deb"
-(cd "$IOS/Piko" && rm -rf .theos packages && make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless PIKO_SELFTEST="$selftest" -j8 >/dev/null)
+(cd "$IOS/Piko" && rm -rf .theos packages && make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless PIKO_SELFTEST="$selftest" PIKO_DEV= PIKO_PROBE= -j8 >/dev/null)
+# A release never carries the dev login or probes (an ambient PIKO_DEV must not leak in).
+if strings -n 6 "$IOS/Piko/.theos/obj/Piko.dylib" | grep -q -E "dev login|devlogin|piko-probe"; then
+  echo "Piko.dylib has dev code in it: refusing to package" >&2; exit 1
+fi
 PIKO_DEB="$(ls "$IOS"/Piko/packages/*.deb | head -1)"
 PIKO_VERSION="$(sed -n 's/^Version: //p' "$IOS/Piko/control")"
 echo "   $PIKO_DEB"
 
-fetch() { # url file: downloaded once per NeoFreeBird version
-  [ -s "$CACHE/$2" ] && return 0
-  curl -fsSL -o "$CACHE/$2.part" "$1"
-  mv "$CACHE/$2.part" "$CACHE/$2"
+pin() { # name: its pinned value for this NeoFreeBird version (ios/nfb-pins.txt)
+  awk -v v="$NFB_VERSION" -v n="$1" '$1 == v && $2 == n { print $3 }' "$IOS/nfb-pins.txt"
+}
+fetch() { # url file: downloaded once per NeoFreeBird version, checked against its pinned SHA-256
+  local want; want="$(pin "$2")"
+  [ -n "$want" ] || { echo "no pinned SHA-256 for $2 (NeoFreeBird $NFB_VERSION) in ios/nfb-pins.txt" >&2; exit 1; }
+  if [ ! -s "$CACHE/$2" ]; then
+    curl -fsSL -o "$CACHE/$2.part" "$1"
+    mv "$CACHE/$2.part" "$CACHE/$2"
+  fi
+  echo "$want  $CACHE/$2" | sha256sum -c --quiet - || { echo "$2: SHA-256 differs from the pinned one" >&2; rm -f "$CACHE/$2"; exit 1; }
 }
 REL="https://github.com/NeoFreeBird/app/releases/download/v$NFB_VERSION"
 NFB_IPA="NeoFreeBird-sideloaded-X_${NFB_VERSION}_${NFB_X}.ipa"
@@ -122,6 +139,8 @@ esac
 echo "== Twitter branding (NeoFreeBird rebrand.sh)"
 NFB_SRC="$CACHE/src"
 [ -d "$NFB_SRC/.git" ] || git clone -q --depth 1 --branch "v$NFB_VERSION" https://github.com/NeoFreeBird/app "$NFB_SRC"
+# Its rebrand.sh runs here: only the pinned commit of the tag.
+[ "$(git -C "$NFB_SRC" rev-parse HEAD)" = "$(pin git-tag)" ] || { echo "NeoFreeBird v$NFB_VERSION is not the pinned commit" >&2; exit 1; }
 PACK_URL="$(sed -n 's/.*default: "\(https:[^"]*\.zip\)".*/\1/p' "$NFB_SRC/.github/workflows/release.yml" | head -1)"
 fetch "$PACK_URL" icons.zip
 twitter_ipa="${ipa/Piko-NeoFreeBird/Piko-Twitter}"
@@ -132,15 +151,14 @@ echo "== NeoFreeBird strings: English for untranslated keys"
 python3 -I "$IOS/fill-nfb-strings.py" "$ipa"
 echo "== Twitter in iOS's permission texts and bundle name"
 python3 -I "$IOS/twitter-names.py" "$ipa"
-echo "== FLEX loaded only in Debug mode (PikoLazyFlex.m)"
+echo "== FLEX loaded only in Debug mode (PikoLazyFlex.m), the denoiser only for voice notes (PikoVoice.x)"
 tmp="$(mktemp -d)"
 unzip -q "$ipa" -d "$tmp"
 fw="$tmp/Payload/Twitter.app/Frameworks"
-if [ -f "$fw/libbhFLEX.dylib" ]; then
-  mv "$fw/libbhFLEX.dylib" "$fw/libbhFLEX-lazy.dylib"
-  rm -f "$ipa"
-  (cd "$tmp" && zip -qry "$ipa" Payload)
-fi
+[ -f "$fw/libbhFLEX.dylib" ] && mv "$fw/libbhFLEX.dylib" "$fw/libbhFLEX-lazy.dylib"
+cp "$DENOISE_DYLIB" "$fw/PikoDenoise.dylib"
+rm -f "$ipa"
+(cd "$tmp" && zip -qry "$ipa" Payload)
 rm -rf "$tmp"
 if [ "$selftest" = 1 ]; then
   mv "$ipa" "${ipa%.ipa}-selftest.ipa"

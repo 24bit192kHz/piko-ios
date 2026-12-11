@@ -10,6 +10,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dlfcn.h>
 #import "PikoBridge.h"
 #import "PikoCore.h"
 
@@ -117,11 +118,39 @@ static const double kPVMaxTotal = 8.0, kPVEncodeReserve = 1.5;
 
 /// VOICE_NOTE_DENOISE: the note without its background noise (DeepFilterNet3 in the shared core, the
 /// network Android runs), or NULL (off, failed, or past `budgetMs`; 0 = no limit). Free with piko_free_floats.
+typedef bool (*PVDenoiseFn)(const float *, size_t, uint32_t, uint32_t, float **, size_t *, char **);
+
+/// The denoiser (DeepFilterNet3 on tract, ~25 MB) lives in Frameworks/PikoDenoise.dylib, which no load command
+/// names: it is loaded the first time a note is cleaned, so launches never pay for it.
+static PVDenoiseFn PVDenoiser(void) {
+    static PVDenoiseFn fn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+        NSString *path = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"PikoDenoise.dylib"];
+        void *h = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+        fn = h ? (PVDenoiseFn)dlsym(h, "piko_voice_denoise") : NULL;
+        PVLog(@"denoise: loaded %@ in %.0f ms%s", path.lastPathComponent, (CFAbsoluteTimeGetCurrent() - t) * 1000,
+              fn ? "" : [NSString stringWithFormat:@" (failed: %s)", dlerror() ?: "no symbol"].UTF8String);
+        (void)t;
+    });
+    return fn;
+}
+
 static float *PVDenoise(const PVPcm *pcm, uint32_t budgetMs, size_t *outLen) {
     if (![PikoDefaults() boolForKey:@"voice_note_denoise"]) return NULL;
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    PVDenoiseFn denoise = PVDenoiser();
+    if (!denoise) return NULL;
+    if (budgetMs) {
+        double spent = (CFAbsoluteTimeGetCurrent() - start) * 1000;
+        if (spent >= budgetMs) return NULL;
+        budgetMs -= (uint32_t)spent;
+    }
     float *out = NULL;
     char *info = NULL;
-    BOOL ok = piko_voice_denoise(pcm->samples, pcm->count, (uint32_t)pcm->rate, budgetMs, &out, outLen, &info);
+    // Both copies of the core free with the system allocator: Piko's piko_free_* release what this one made.
+    BOOL ok = denoise(pcm->samples, pcm->count, (uint32_t)pcm->rate, budgetMs, &out, outLen, &info);
     PVLog(@"denoise: %s", info ?: (ok ? "done" : "failed"));
     if (info) piko_free_string(info);
     return ok ? out : NULL;
@@ -288,6 +317,13 @@ static BOOL PVBubblePlaying(UIView *view) {
 
 static const void *kPVButton = &kPVButton, *kPVLabelOf = &kPVLabelOf;
 
+// The bubble a duration label belongs to, held weakly (a reused label may outlive its bubble).
+@interface PVWeakBox : NSObject
+@property (nonatomic, weak) UIView *view;
+@end
+@implementation PVWeakBox
+@end
+
 static void PVDecorate(UIView *bubble);
 
 @interface UIView (PikoVoiceActions)
@@ -379,6 +415,9 @@ static void PVToggle(UIView *bubble) {
 
 /// The time label as Android shows it: "before → after" while a pause-free copy (or a note you sent
 /// without pauses) is idle, X's own countdown while it plays.
+/// Files already looked up with no record of a sent cut: their label updates skip the file read and hash.
+static NSMutableSet<NSString *> *gPVNotSent;
+
 static NSString *PVLabelText(UIView *bubble, NSString *original) {
     NSURL *url = PVBubbleURL(bubble);
     if (!url || !original) return original;
@@ -386,7 +425,11 @@ static NSString *PVLabelText(UIView *bubble, NSString *original) {
     @synchronized (PVEntries()) {
         e = PVEntries()[url.path];
     }
-    if (!e) {
+    BOOL known;
+    @synchronized (PVEntries()) {
+        known = [gPVNotSent containsObject:url.path];
+    }
+    if (!e && !known) {
         NSString *sig = PVSignature(url);
         NSString *v = sig ? [PikoDefaults() stringForKey:[@"voice_sent:" stringByAppendingString:sig]] : nil;
         NSArray *parts = [v componentsSeparatedByString:@"|"];
@@ -397,6 +440,11 @@ static NSString *PVLabelText(UIView *bubble, NSString *original) {
             e.after = [parts[1] doubleValue];
             @synchronized (PVEntries()) {
                 PVEntries()[url.path] = e;
+            }
+        } else {
+            @synchronized (PVEntries()) {
+                if (!gPVNotSent || gPVNotSent.count > 2000) gPVNotSent = [NSMutableSet set];
+                [gPVNotSent addObject:url.path];
             }
         }
     }
@@ -470,7 +518,9 @@ static const void *kPVSpeedButton = &kPVSpeedButton;
 static void PVDecorate(UIView *bubble) {
     UILabel *label = PVObjectIvar(bubble, "durationLabel");
     if (![label isKindOfClass:UILabel.class]) return;
-    objc_setAssociatedObject(label, kPVLabelOf, bubble, OBJC_ASSOCIATION_ASSIGN);
+    PVWeakBox *box = [PVWeakBox new];
+    box.view = bubble;
+    objc_setAssociatedObject(label, kPVLabelOf, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSURL *url = PVBubbleURL(bubble);
     UIButton *speed = objc_getAssociatedObject(bubble, kPVSpeedButton);
     UIButton *button = objc_getAssociatedObject(bubble, kPVButton);
@@ -663,7 +713,7 @@ static void PVLayout(UIView *bubble) {
 
 %hook UILabel
 - (void)setText:(NSString *)text {
-    UIView *bubble = objc_getAssociatedObject(self, kPVLabelOf);
+    UIView *bubble = ((PVWeakBox *)objc_getAssociatedObject(self, kPVLabelOf)).view;
     if (bubble && [PikoDefaults() boolForKey:@"voice_note_cut_button"]) {
         NSString *original = objc_getAssociatedObject(self, @selector(piko_voiceSetText:));
         if (text && ![text containsString:@"→"] && ![text containsString:@"←"]) {
@@ -714,6 +764,9 @@ static void PVCutRecording(AVAudioRecorder *recorder) {
             if ([NSFileManager.defaultManager replaceItemAtURL:url withItemAtURL:tmp backupItemName:nil options:0 resultingItemURL:nil error:&error]) {
                 NSString *sig = PVSignature(url);
                 if (sig && o == PVCut) [PikoDefaults() setObject:[NSString stringWithFormat:@"%f|%f", before, after] forKey:[@"voice_sent:" stringByAppendingString:sig]];
+                @synchronized (PVEntries()) {
+                    [gPVNotSent removeAllObjects];
+                }
             }
         }
         [NSFileManager.defaultManager removeItemAtURL:tmp error:nil];
@@ -737,14 +790,53 @@ static void PVCutRecording(AVAudioRecorder *recorder) {
         ok = YES;
     }
 #endif
-    if (ok) PVCutRecording(recorder);
-    %orig(recorder, ok);
+    if (!ok || ![PikoDefaults() boolForKey:@"voice_note_cut_sent"]) {
+        %orig(recorder, ok);
+        return;
+    }
+    // The cut (and the noise removal, seconds on a long take) runs off the main thread; X hears that
+    // the take is done once its file is final.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        PVCutRecording(recorder);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            %orig(recorder, ok);
+        });
+    });
 }
 %end
 
 %end
 
+#ifdef PIKO_DEV
+// Documents/denoise-test: the noise removal on Documents/piko-voice-test.m4a (loads PikoDenoise.dylib on first use).
+static void PVDenoiseTestWatch(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *flag = [docs stringByAppendingPathComponent:@"denoise-test"];
+    [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(__unused NSTimer *t) {
+        if (![NSFileManager.defaultManager fileExistsAtPath:flag]) return;
+        [NSFileManager.defaultManager removeItemAtPath:flag error:nil];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            PVPcm pcm = {0};
+            if (!PVDecode([NSURL fileURLWithPath:[docs stringByAppendingPathComponent:@"piko-voice-test.m4a"]], &pcm)) {
+                PVLog(@"denoise test: no test note");
+                return;
+            }
+            CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+            size_t n = 0;
+            float *clean = PVDenoise(&pcm, 0, &n);
+            PVLog(@"denoise test: %zu samples -> %s %zu samples in %.0f ms", pcm.count, clean ? "cleaned" : "FAILED", n,
+                  (CFAbsoluteTimeGetCurrent() - t) * 1000);
+            if (clean) piko_free_floats(clean, n);
+            PVPcmFree(&pcm);
+        });
+    }];
+}
+#endif
+
 %ctor {
+#ifdef PIKO_DEV
+    dispatch_async(dispatch_get_main_queue(), ^{ PVDenoiseTestWatch(); });
+#endif
     Class bubble = objc_getClass("_TtC6ChatUI26MessageAttachmentAudioView");
     if (bubble) %init(VoiceHeard, PVBubble = bubble);
     Class composerRecorder = objc_getClass("_TtC19ChatMessageComposer19DeviceAudioRecorder");
