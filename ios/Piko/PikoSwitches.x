@@ -13,9 +13,89 @@
 // PREMIUM_ENABLE_FORCE_PIP (premium_enable_force_pip): videos go on in picture-in-picture when you
 // leave the app, as on Android (EnableForcePipPatch): X's native PiP switches read on, including the
 // one that gives it to accounts without Premium.
+// HIDE_GROK (hide_grok, on): Android switches off 14 grok_* flags (FeatureSwitchPatch), among them the tab
+// badge, the share attachment and share card, ads/trend analysis, the Imagine and "download Grok" prompts.
+// On iOS the setting is NeoFreeBird's three Grok switches (hide_grok_analyze/create/sidebar, all on by default),
+// which cover the buttons, composer and side menu; the X for iOS switches they leave on read off here while
+// the matching NeoFreeBird switch is on.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import "PikoBridge.h"
+#import "PikoMenu.h"
+
+/// NeoFreeBird's switches default to on (BHTSettings), so an unset key counts as on.
+static BOOL PHNFBOn(NSString *key) {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:key];
+    return v ? [v boolValue] : YES;
+}
+
+static NSNumber *PHGrokOverride(NSString *key) {
+    static NSDictionary<NSString *, NSString *> *grok; // switch → NeoFreeBird setting (Grok, premium upsells)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *analyze = @"hide_grok_analyze", *create = @"hide_grok_create", *sidebar = @"hide_grok_sidebar";
+        grok = @{
+            // the tab badge (Android grok_android_tab_badge_enabled)
+            @"grok_ios_v2_dash_new_badge_enabled": sidebar,
+            // share card and the Grok share entry (grok_share_attachment_enabled, grok_inline_sharecard_ask_grok_enabled)
+            @"grok_sharecard_post_preview_enabled": analyze,
+            @"grok_deeplinking_for_share_enabled": analyze,
+            // ads and trend analysis (grok_android_analyze_ads_enabled, _trend_fetch_enabled)
+            @"grok_ios_analyze_ads_button_enabled": analyze,
+            @"grok_ios_author_view_analyze_button_fetch_trends_enabled": analyze,
+            @"grok_ios_top_search_summary_inline_followup_enabled": analyze,
+            // Imagine prompts (grok_android_imagine_cta_enabled, _imagine_create_your_own_enabled)
+            @"grok_ios_imagine_2_cta_enabled": create,
+            @"grok_ios_imagine_2_render_card_enabled": create,
+            @"grok_timeline_create_own_is_enabled_quoted_status": create,
+            @"grok_ios_grok_bot_post_cta_enabled": create,
+            @"grok_ios_grok_bot_post_cta_image_enabled": create,
+            @"grok_ios_grok_bot_reply_cta_enabled": create,
+            @"grok_ios_grok_bot_tagged_post_cta_enabled": create,
+            // "download Grok" prompts (grok_android_download_grok_cta_enabled, Play install/deep link)
+            @"grok_explain_download_banner_enabled": create,
+            @"grok_chat_download_standalone_button_enabled": create,
+            @"grok_ios_gix_image_transfer_cta_enabled": create,
+            @"grok_imagine_composer_toolbar_imagine_app_transfer_enabled": create,
+            @"grok_imagine_inter_app_transfer_image_enabled": create,
+            // ADS_REMOVE_PREMIUM_UPSELL (NeoFreeBird hide_premium_offer): the one subscriptions_upsells_* switch of
+            // Android's list that X for iOS has and NeoFreeBird doesn't already turn off.
+            @"subscriptions_upsells_user_profile_name_migration_enabled": @"hide_premium_offer",
+        };
+    });
+    NSString *nfb = grok[key];
+    if (!nfb || !PHNFBOn(nfb)) return nil;
+#ifdef PIKO_DEV
+    static NSMutableSet *seen;
+    static dispatch_once_t logOnce;
+    dispatch_once(&logOnce, ^{ seen = [NSMutableSet set]; });
+    BOOL first;
+    @synchronized(seen) { first = ![seen containsObject:key]; [seen addObject:key]; }
+    if (first) PikoMenuLog([@"grok switch off: " stringByAppendingString:key]);
+#endif
+    return @NO;
+}
+
+// MEDIA_HD_UPLOADS (on; on iOS NeoFreeBird's upload_full_hd_videos, which Piko turns on by default): as Android's
+// hdUploads, photos take X's high-quality path, 4096 px on every network tier (poor, good, great and the
+// "high quality images" setting) instead of X's smaller default; X for iOS has no quality switch to match Android's 85.
+static NSNumber *PHUploadOverride(NSString *key) {
+    if (![key hasPrefix:@"photo_upload_"] && ![key isEqualToString:@"ios_photo_upload_high_quality_enabled"]) return nil;
+    if (!PHNFBOn(@"upload_full_hd_videos")) return nil;
+    if ([key isEqualToString:@"ios_photo_upload_high_quality_enabled"]) return @YES;
+    static NSSet *tiers;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tiers = [NSSet setWithArray:@[ @"photo_upload_poor_default_resolution", @"photo_upload_good_default_resolution",
+                                       @"photo_upload_great_default_resolution",
+                                       @"photo_upload_high_quality_images_upload_default_resolution" ]];
+    });
+    if (![tiers containsObject:key]) return nil;
+#ifdef PIKO_DEV
+    PikoMenuLog([@"upload switch read: " stringByAppendingString:key]);
+#endif
+    return @4096;
+}
 
 static NSNumber *PHOverride(NSString *key) {
     static NSDictionary<NSString *, NSArray *> *map; // switch → [value, Piko setting]
@@ -34,7 +114,8 @@ static NSNumber *PHOverride(NSString *key) {
         };
     });
     NSArray *e = [key isKindOfClass:NSString.class] ? map[key] : nil;
-    return e && [PikoDefaults() boolForKey:e[1]] ? e[0] : nil;
+    if (e) return [PikoDefaults() boolForKey:e[1]] ? e[0] : nil;
+    return PHUploadOverride(key) ?: PHGrokOverride(key);
 }
 
 %group PHSwitches
@@ -73,7 +154,29 @@ static NSNumber *PHOverride(NSString *key) {
 %end
 %end
 
+// MEDIA_HD_UPLOADS, at the place X picks a photo's upload size: the upload configuration's size for each network
+// tier (low, medium, high bandwidth) and for the "high quality image uploads" setting reads 4096 px.
+static long long PHUploadDimension(long long orig, const char *what) {
+#ifdef PIKO_DEV
+    PikoMenuLog([NSString stringWithFormat:@"upload dimension %s: X %lld", what, orig]);
+#endif
+    return PHNFBOn(@"upload_full_hd_videos") ? MAX(orig, 4096) : orig;
+}
+
+%group PHUpload
+%hook TTMUploadConfiguration
+- (long long)photoLowBandwidthUploadDimension { return PHUploadDimension(%orig, "low"); }
+- (long long)photoMediumBandwidthUploadDimension { return PHUploadDimension(%orig, "medium"); }
+- (long long)photoHighBandwidthUploadDimension { return PHUploadDimension(%orig, "high"); }
+- (long long)photoUploadHighQualityImagesUploadDefaultResolution { return PHUploadDimension(%orig, "hq"); }
+%end
+%end
+
 %ctor {
+    Class upload = objc_getClass("TTMUploadConfiguration");
+    if ([upload instancesRespondToSelector:NSSelectorFromString(@"photoHighBandwidthUploadDimension")]) {
+        %init(PHUpload);
+    }
     Method shutdown = class_getInstanceMethod(objc_getClass("T1AppShutdownManager"), @selector(processAppShutdown));
     if (shutdown && strcmp(method_getTypeEncoding(shutdown), "v16@0:8") == 0) %init(PHShutdown);
     NSArray *sels = @[@"boolForKey:", @"unsafePeekBoolForKey:", @"integerForKey:", @"unsafePeekIntegerForKey:", @"doubleForKey:",
