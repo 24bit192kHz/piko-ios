@@ -4,6 +4,7 @@
 #import "PikoHiddenLog.h"
 #import "PikoLoginToken.h"
 #import "PikoBackup.h"
+#import "PikoCountryPickerViewController.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/message.h>
 #import "PikoSettings.gen.h"
@@ -220,7 +221,9 @@ void PikoReaderClearCache(void);
     NSDictionary *row = [self rowAt:ip];
     NSString *key = row[@"key"];
     NSInteger kind = [row[@"kind"] integerValue];
-    if (kind == PikoRowText) {
+    if ([key isEqualToString:@"country_blocked"]) {
+        [self.navigationController pushViewController:[[PikoCountryPickerViewController alloc] initWithRow:row] animated:YES];
+    } else if (kind == PikoRowText) {
         UIAlertController *a = [UIAlertController alertControllerWithTitle:PikoOptionLabel(row[@"title"])
                                                                    message:[row[@"desc"] length] ? PikoString(row[@"desc"]) : nil
                                                             preferredStyle:UIAlertControllerStyleAlert];
