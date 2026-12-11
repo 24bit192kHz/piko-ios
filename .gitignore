@@ -1,0 +1,7 @@
+ios/.cache/
+ios/out/
+ios/Piko/.theos/
+ios/Piko/packages/
+ios/selftest/
+ios/Piko/layout/Library/Application Support/Piko.bundle/selftest/
+ios/altsource.json
