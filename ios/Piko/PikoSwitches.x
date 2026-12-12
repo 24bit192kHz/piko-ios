@@ -19,6 +19,8 @@
 // which cover the buttons, composer and side menu; the X for iOS switches they leave on read off here while
 // the matching NeoFreeBird switch is on.
 #import <Foundation/Foundation.h>
+#import <os/lock.h>
+#import "PikoFeatureFlags.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import "PikoBridge.h"
@@ -101,7 +103,80 @@ static NSNumber *PHUploadOverride(NSString *key) {
     return @4096;
 }
 
+// MISC_FEATURE_FLAGS (misc_feature_flags): the user's own switch values from the Feature flags page ("name:true,
+// name:false,", Android's FeatureSwitchPatch.load), ahead of Piko's and NeoFreeBird's. MISC_FEATURE_FLAGS_SEARCH
+// (misc_feature_flags_search): every switch X reads as a bool, for the page's search, saved at most every 5 s
+// (X reads hundreds at launch), as Android's addFeatureFlagSearchItem.
+static os_unfair_lock gPHFlagLock = OS_UNFAIR_LOCK_INIT;
+static NSDictionary<NSString *, NSNumber *> *gPHUser;
+static NSMutableSet<NSString *> *gPHSeen;
+static NSMutableString *gPHSeenText;
+static BOOL gPHSeenSaveQueued;
+
+static void PHLoadFlagsLocked(void) {
+    NSMutableDictionary *user = [NSMutableDictionary dictionary];
+    for (NSString *item in [[PikoDefaults() stringForKey:@"misc_feature_flags"] ?: @"" componentsSeparatedByString:@","]) {
+        NSArray *p = [item componentsSeparatedByString:@":"];
+        if (p.count == 2 && [p[0] length]) user[p[0]] = @([p[1] isEqualToString:@"true"]);
+    }
+    gPHUser = user;
+    NSString *seen = [PikoDefaults() stringForKey:@"misc_feature_flags_search"] ?: @"";
+    gPHSeenText = [seen mutableCopy];
+    gPHSeen = [NSMutableSet set];
+    for (NSString *n in [seen componentsSeparatedByString:@","])
+        if (n.length) [gPHSeen addObject:n];
+}
+
+void PikoFeatureFlagsReload(void) {
+    os_unfair_lock_lock(&gPHFlagLock);
+    PHLoadFlagsLocked();
+    os_unfair_lock_unlock(&gPHFlagLock);
+}
+
+static NSNumber *PHUserFlag(NSString *key) {
+    if (![key isKindOfClass:NSString.class]) return nil;
+    os_unfair_lock_lock(&gPHFlagLock);
+    if (!gPHUser) PHLoadFlagsLocked();
+    NSNumber *v = gPHUser.count ? gPHUser[key] : nil;
+    os_unfair_lock_unlock(&gPHFlagLock);
+    return v;
+}
+
+static void PHSeenFlag(NSString *key) {
+    if (![key isKindOfClass:NSString.class] || !key.length) return;
+    os_unfair_lock_lock(&gPHFlagLock);
+    if (!gPHSeen) PHLoadFlagsLocked();
+    BOOL save = NO;
+    if (![gPHSeen containsObject:key]) {
+        [gPHSeen addObject:key];
+        [gPHSeenText appendFormat:@"%@,", key];
+        save = !gPHSeenSaveQueued;
+        gPHSeenSaveQueued = YES;
+    }
+    os_unfair_lock_unlock(&gPHFlagLock);
+    if (save)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            os_unfair_lock_lock(&gPHFlagLock);
+            NSString *all = [gPHSeenText copy];
+            gPHSeenSaveQueued = NO;
+            os_unfair_lock_unlock(&gPHFlagLock);
+            [PikoDefaults() setObject:all forKey:@"misc_feature_flags_search"];
+        });
+}
+
 static NSNumber *PHOverride(NSString *key) {
+    NSNumber *user = PHUserFlag(key);
+    if (user) return user;
+    // TIMELINE_ENABLE_VID_AUTO_ADVANCE (timeline_enable_vid_auto_advance, default off): the immersive player's
+    // auto-advance threshold, 1 (on) or -1 (off), as Android's Pref.enableVidAutoAdvance.
+    if ([key isKindOfClass:NSString.class] && [key isEqualToString:@"immersive_video_auto_advance_duration_threshold"])
+    {
+#ifdef PIKO_DEV
+        static dispatch_once_t logged;
+        dispatch_once(&logged, ^{ PikoMenuLog(@"auto-advance threshold read"); });
+#endif
+        return [PikoDefaults() boolForKey:@"timeline_enable_vid_auto_advance"] ? @1 : @-1;
+    }
     static NSDictionary<NSString *, NSArray *> *map; // switch → [value, Piko setting]
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -150,7 +225,7 @@ static BOOL PHInteresting(NSString *key) {
         if (!gPHMapKeys || !gPHGrokKeys) return;
         NSMutableSet *k = [NSMutableSet setWithArray:gPHMapKeys];
         [k addObjectsFromArray:gPHGrokKeys];
-        [k addObjectsFromArray:@[ @"ios_photo_upload_high_quality_enabled", @"photo_upload_poor_default_resolution",
+        [k addObjectsFromArray:@[ @"immersive_video_auto_advance_duration_threshold", @"ios_photo_upload_high_quality_enabled", @"photo_upload_poor_default_resolution",
                                   @"photo_upload_good_default_resolution", @"photo_upload_great_default_resolution",
                                   @"photo_upload_high_quality_images_upload_default_resolution" ]];
         NSMutableArray *p = [NSMutableArray array];
@@ -177,13 +252,13 @@ static BOOL PHInteresting(NSString *key) {
 #define PH_X(T, cls, key) do { \
     static IMP x_; static dispatch_once_t xo_; \
     dispatch_once(&xo_, ^{ x_ = PHXMethod(cls, _cmd); }); \
-    if (x_ && !PHInteresting(key)) return ((T (*)(id, SEL, NSString *))x_)(self, _cmd, key); \
+    if (x_ && !PHInteresting(key) && !PHUserFlag(key)) return ((T (*)(id, SEL, NSString *))x_)(self, _cmd, key); \
 } while (0)
 
 %group PHSwitches
 %hook TFSFeatureSwitches
-- (BOOL)boolForKey:(NSString *)key { PH_X(BOOL, "TFSFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
-- (BOOL)unsafePeekBoolForKey:(NSString *)key { PH_X(BOOL, "TFSFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
+- (BOOL)boolForKey:(NSString *)key { PHSeenFlag(key); PH_X(BOOL, "TFSFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
+- (BOOL)unsafePeekBoolForKey:(NSString *)key { PHSeenFlag(key); PH_X(BOOL, "TFSFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
 - (NSInteger)integerForKey:(NSString *)key { PH_X(NSInteger, "TFSFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.integerValue : %orig; }
 - (NSInteger)unsafePeekIntegerForKey:(NSString *)key { PH_X(NSInteger, "TFSFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.integerValue : %orig; }
 - (double)doubleForKey:(NSString *)key { PH_X(double, "TFSFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.doubleValue : %orig; }
@@ -196,8 +271,8 @@ static BOOL PHInteresting(NSString *key) {
 
 %group PHInstrumented
 %hook TFSInstrumentedFeatureSwitches
-- (BOOL)boolForKey:(NSString *)key { PH_X(BOOL, "TFSInstrumentedFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
-- (BOOL)unsafePeekBoolForKey:(NSString *)key { PH_X(BOOL, "TFSInstrumentedFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
+- (BOOL)boolForKey:(NSString *)key { PHSeenFlag(key); PH_X(BOOL, "TFSInstrumentedFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
+- (BOOL)unsafePeekBoolForKey:(NSString *)key { PHSeenFlag(key); PH_X(BOOL, "TFSInstrumentedFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.boolValue : %orig; }
 - (NSInteger)integerForKey:(NSString *)key { PH_X(NSInteger, "TFSInstrumentedFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.integerValue : %orig; }
 - (NSInteger)unsafePeekIntegerForKey:(NSString *)key { PH_X(NSInteger, "TFSInstrumentedFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.integerValue : %orig; }
 - (double)doubleForKey:(NSString *)key { PH_X(double, "TFSInstrumentedFeatureSwitches", key); NSNumber *o = PHOverride(key); return o ? o.doubleValue : %orig; }

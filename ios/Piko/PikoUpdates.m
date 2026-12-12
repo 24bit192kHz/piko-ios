@@ -19,13 +19,13 @@ static BOOL gBusy, gShowing;
 
 NSString *PikoUpdatesCurrentVersion(void) { return @PIKO_VERSION; }
 
+// "3.11.1-plus.17" (the release tag) and "3.11.1.17" (this build) both give 3, 11, 1, 17: words are skipped.
 static NSArray<NSNumber *> *Parts(NSString *v) {
     NSMutableArray *out = [NSMutableArray array];
     for (NSString *p in [v componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@".-+"]]) {
         NSScanner *s = [NSScanner scannerWithString:p];
         NSInteger n;
-        if ([s scanInteger:&n]) [out addObject:@(n)];
-        else break;
+        if ([s scanInteger:&n] && s.isAtEnd) [out addObject:@(n)];
     }
     return out;
 }
@@ -159,4 +159,10 @@ __attribute__((constructor)) static void PikoUpdatesInit(void) {
         // Let the first frame settle before touching the network.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ Maybe(); });
     }];
+}
+
+void PikoOpenChangelogs(void) {
+    // Android shows the release notes in a dialog; here, the releases page.
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases", kRepo]];
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
 }

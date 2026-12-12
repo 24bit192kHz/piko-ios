@@ -10,12 +10,26 @@ import argparse
 import datetime
 import json
 import os
+import plistlib
+import zipfile
 from pathlib import Path
 
 REPO = os.environ.get("PIKO_REPO", "24bit192kHz/piko-ios")
 # The source and its icon are served by the download page (24bit192kHz/piko-plus, GitHub Pages).
 SITE = os.environ.get("PIKO_SITE", "https://24bit192khz.github.io/piko-plus")
 SOURCE_URL = f"{SITE}/altsource.json"
+
+
+def min_os(ipa):
+    """The app's MinimumOSVersion (SideStore offers the IPA only to devices that can install it), else 15.0."""
+    try:
+        with zipfile.ZipFile(ipa) as z:
+            name = next(n for n in z.namelist() if n.count("/") == 2 and n.startswith("Payload/")
+                        and n.endswith(".app/Info.plist"))
+            value = plistlib.loads(z.read(name)).get("MinimumOSVersion")
+        return value if isinstance(value, str) and value else "15.0"
+    except (OSError, StopIteration, zipfile.BadZipFile, plistlib.InvalidFileException):
+        return "15.0"
 
 
 def main():
@@ -28,7 +42,9 @@ def main():
     a = ap.parse_args()
 
     ipa = Path(a.ipa)
-    tag = f"ios-v{a.version}"
+    # <version>.<plus> is released under Android's tag for the same release, v<version>-plus.<plus>.
+    parts = a.version.split(".")
+    tag = f"v{'.'.join(parts[:3])}-plus.{parts[3]}" if len(parts) == 4 else f"ios-v{a.version}"
     version = {
         "version": a.version,
         "buildVersion": f"{a.version}+x{a.x_version}",
@@ -36,7 +52,7 @@ def main():
         "localizedDescription": f"X {a.x_version}, NeoFreeBird {a.nfb}, Piko {a.version}.",
         "downloadURL": f"https://github.com/{REPO}/releases/download/{tag}/{ipa.name}",
         "size": ipa.stat().st_size,
-        "minOSVersion": "15.0",
+        "minOSVersion": min_os(ipa),
     }
 
     out = Path(a.out)

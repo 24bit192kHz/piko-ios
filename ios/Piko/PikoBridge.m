@@ -281,6 +281,10 @@ static void PikoRegisterNFBDefaults(void) {
         @"upload_full_hd_videos": @YES,     // MEDIA_HD_UPLOADS
         @"disable_immersive_scroll": @YES,  // TIMELINE_HIDE_IMMERSIVE_PLAYER
         @"tweet_to_image": @YES,            // SHARE_IMAGE_ENABLED
+        @"direct_save": @YES,               // Android saves downloads without asking
+        @"default_reply_sort": @1,          // REPLY_SORTING_LAST_FILTER: Android starts on Relevance
+        @"undo_tweet_timeout": @0,          // NATIVE_UNDO_POSTS: off on Android until turned on (then 10 s)
+        @"sharing_domain": @"x.com",        // CUSTOM_SHARING_DOMAIN: Android shares x.com links by default
     }];
 }
 
@@ -295,6 +299,24 @@ void PikoWaitReady(void) {
     if (gPikoReady && !dispatch_get_specific(&gPikoInitKey)) dispatch_group_wait(gPikoReady, DISPATCH_TIME_FOREVER);
 }
 
+static void PikoResponseLogStart(void);
+
+/// SHARE_IMAGE_AUTOCLEANUP (share_image_autocleanup): as Android deletes its shared-post captures older than a day at
+/// launch, the post images NeoFreeBird shares or saves (NSTemporaryDirectory/<UUID>.png) go after 24 hours.
+static void PikoSweepSharedImages(void) {
+    if (![PikoDefaults() boolForKey:@"share_image_autocleanup"]) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *tmp = [NSURL fileURLWithPath:NSTemporaryDirectory()];
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-24 * 3600];
+    for (NSURL *f in [fm contentsOfDirectoryAtURL:tmp includingPropertiesForKeys:@[ NSURLContentModificationDateKey ] options:0 error:nil]) {
+        NSString *name = f.lastPathComponent;
+        if (![name.pathExtension.lowercaseString isEqualToString:@"png"] || ![[NSUUID alloc] initWithUUIDString:name.stringByDeletingPathExtension]) continue;
+        NSDate *m = nil;
+        [f getResourceValue:&m forKey:NSURLContentModificationDateKey error:nil];
+        if (m && [m compare:cutoff] == NSOrderedAscending) [fm removeItemAtURL:f error:nil];
+    }
+}
+
 /// Opens the core: Piko's settings and their defaults, the country store, the first config. Off the main thread
 /// while X launches (it took ~0.4 s of the emulated iPhone's main thread): calls into the core wait for it.
 static void PikoOpen(void) {
@@ -306,7 +328,9 @@ static void PikoOpen(void) {
     NSDictionary *values = [NSDictionary dictionaryWithContentsOfURL:set];
     // "__reset": back to Piko's defaults first (the test sets only what it names).
     if ([values[@"__reset"] boolValue]) [PikoDefaults() removePersistentDomainForName:@"piko"];
-    [values enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) { [PikoDefaults() setObject:v forKey:k]; }];
+    [values enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+        if (![k hasPrefix:@"__"]) [PikoDefaults() setObject:v forKey:k];
+    }];
     if (values) [NSFileManager.defaultManager removeItemAtURL:set error:nil];
 #endif
 #ifdef PIKO_DEV
@@ -323,6 +347,8 @@ static void PikoOpen(void) {
 #endif
     piko_init([dir URLByAppendingPathComponent:@"piko_countries.db"].path.UTF8String);
     PikoSyncConfig();
+    PikoSweepSharedImages();
+    PikoResponseLogStart();
 }
 
 void PikoStart(void) {
@@ -492,6 +518,48 @@ static void Capture(NSString *url, NSString *variables, NSData *body, size_t out
     });
 }
 
+// LOG_RES (logging_response) and LOG_RES_OVRD (logging_response_overwrite_file), as Android's ResponseLogger: each
+// server response X loads through Piko (GraphQL, search type-ahead) is appended to Server-Response-Log.txt, except
+// token answers; with "overwrite" the file starts empty at each launch. Android writes it to Download/Piko; here it
+// is in Piko's cache folder and the Logging section shares it (X's Documents folder holds its sign-in data, so it is
+// not opened to the Files app).
+NSURL *PikoResponseLogURL(void) {
+    NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    return [[caches URLByAppendingPathComponent:@"Piko" isDirectory:YES] URLByAppendingPathComponent:@"Server-Response-Log.txt"];
+}
+
+static dispatch_queue_t PikoResponseLogQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("piko.response-log", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+
+static void PikoResponseLogStart(void) {
+    if (![PikoDefaults() boolForKey:@"logging_response_overwrite_file"]) return;
+    dispatch_async(PikoResponseLogQueue(), ^{
+        [NSFileManager.defaultManager removeItemAtURL:PikoResponseLogURL() error:nil];
+    });
+}
+
+static void PikoResponseLog(NSData *body) {
+    if (![PikoDefaults() boolForKey:@"logging_response"] || body.length < 16) return;
+    const char *b = body.bytes;
+    if (!strncmp(b + 2, "session_token", 13) || !strncmp(b + 2, "guest_token", 11)) return;
+    NSData *copy = [body copy];
+    dispatch_async(PikoResponseLogQueue(), ^{
+        NSURL *url = PikoResponseLogURL();
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm createDirectoryAtURL:url.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        if (![fm fileExistsAtPath:url.path]) [NSData.data writeToURL:url atomically:NO];
+        NSFileHandle *h = [NSFileHandle fileHandleForWritingToURL:url error:nil];
+        [h seekToEndOfFile];
+        [h writeData:copy];
+        [h writeData:[@"\n\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        [h closeFile];
+    });
+}
+
 NSData *PikoRewrite(NSURLRequest *request, NSData *data) {
     if (data.length == 0) return nil;
     NSString *url = request.URL.absoluteString;
@@ -511,6 +579,7 @@ NSData *PikoRewrite(NSURLRequest *request, NSData *data) {
     if ([url rangeOfString:@"/HomeTimeline"].location != NSNotFound || [url rangeOfString:@"/HomeLatestTimeline"].location != NSNotFound)
         PikoSpeedHomeLoaded();
     uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    PikoResponseLog(data);
     if (CaptureOn()) {
         BOOL c = changed == 1 && out;
         Capture(url, variables, data, c ? outLen : data.length,
